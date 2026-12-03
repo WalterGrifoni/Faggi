@@ -1,0 +1,178 @@
+// ============================================================================
+// Autore: Walter Grifoni
+// Blocco : FB_ControlloMotore  (TIA Portal V21, S7-1200/1500, linguaggio SCL)
+// Scopo  : controllo di un motore in partenza diretta con 4 modi di lavoro,
+//          gestione guasto termico, emergenza e riavvio dopo black-out.
+// Uso    : un'istanza (DB) per ogni motore. Chiamare nell'OB1 (o ciclico).
+// IMPORTANTE: le variabili Static devono essere RETENTIVE (colonna "Mantenimento"
+//             spuntata nell'interfaccia del blocco/DB istanza), altrimenti il
+//             riavvio dopo black-out non funziona.
+// ============================================================================
+// DOVE PUOI INTERVENIRE DA SOLO: cerca i commenti "<< MODIFICA >>"
+// ============================================================================
+FUNCTION_BLOCK "FB_ControlloMotore"
+{ S7_Optimized_Access := 'TRUE' }
+VERSION : 0.1
+
+VAR_INPUT
+   Modo            : Int;   // 0=fermo 1=acceso 2=acceso con cicli lavoro/pausa 3=come 2 ma solo in fascia oraria
+   Termico_OK      : Bool;  // Ingresso salvamotore: FALSE = guasto termico
+   Emergenza_OK    : Bool;  // Ingresso emergenza:   FALSE = emergenza attiva
+   Reset           : Bool;  // Pulsante reset allarmi (consenso al riarmo manuale)
+   Lavoro_min      : Int;   // Modi 2 e 3: minuti di LAVORO (motore acceso)
+   Pausa_min       : Int;   // Modi 2 e 3: minuti di PAUSA (motore fermo)
+   OraAttuale      : TOD;   // Ora corrente (da orologio CPU, vedi nota in fondo)
+   OraStart        : TOD;   // Modo 3: ora di partenza
+   OraStop         : TOD;   // Modo 3: ora di spegnimento
+   RitardoAvviso   : Time := T#5s;  // << MODIFICA >> durata avviso acustico prima di OGNI ripartenza
+END_VAR
+
+VAR_OUTPUT
+   Motore_ON       : Bool;  // Uscita comando contattore motore
+   AllarmeTermico  : Bool;  // Guasto termico memorizzato
+   AllarmeEmerg    : Bool;  // Emergenza memorizzata
+   AttesaRiavvio   : Bool;  // TRUE = riavvio manuale necessario (portare Modo a 0)
+   InPausa         : Bool;  // Informazione per HMI: motore in pausa di ciclo
+   Avviso_Acustico : Bool;  // Uscita sirena/cicalino: attiva durante il preavviso di partenza
+END_VAR
+
+VAR
+   // ---- Memorie RETENTIVE (sopravvivono al black-out) ----
+   LatchTermico    : Bool;  // Allarme termico memorizzato
+   LatchEmerg      : Bool;  // Allarme emergenza memorizzato
+   BloccoRiavvio   : Bool;  // Dopo un allarme: il motore riparte solo dopo Modo=0
+   // ---- Memorie non retentive ----
+   FaseLavoro      : Bool;  // TRUE = fase lavoro, FALSE = fase pausa
+   Tmr             : TON_TIME;  // Timer cicli lavoro/pausa
+   InFascia        : Bool;  // Modo 3: ora dentro la fascia attiva
+   CicloAttivo     : Bool;  // Modo 2/3 abilitato al ciclo
+   Richiesta       : Bool;  // Richiesta di marcia calcolata dal modo
+   PT              : Time;  // Tempo preset corrente
+   Pronto          : Bool;  // Marcia consentita (prima del preavviso acustico)
+   TmrAvviso       : TON_TIME;  // Timer preavviso acustico
+END_VAR
+
+BEGIN
+// ---------------------------------------------------------------------------
+// 1) ALLARMI: si memorizzano appena un ingresso va FALSE (logica a sicurezza
+//    positiva: filo interrotto = allarme). Il latch e' retentivo, quindi un
+//    allarme presente prima di un black-out resta attivo al ritorno rete.
+// ---------------------------------------------------------------------------
+IF NOT #Termico_OK THEN
+    #LatchTermico := TRUE;
+END_IF;
+IF NOT #Emergenza_OK THEN
+    #LatchEmerg := TRUE;
+END_IF;
+
+// Un nuovo allarme impone il riavvio manuale.
+IF #LatchTermico OR #LatchEmerg THEN
+    #BloccoRiavvio := TRUE;
+END_IF;
+
+// ---------------------------------------------------------------------------
+// 2) RESET: cancella l'allarme solo se l'ingresso e' tornato sano.
+//    Dopo il reset il motore NON riparte da solo: serve Modo = 0 e poi un
+//    nuovo modo (riavvio manuale).
+// ---------------------------------------------------------------------------
+IF #Reset THEN
+    IF #Termico_OK THEN
+        #LatchTermico := FALSE;
+    END_IF;
+    IF #Emergenza_OK THEN
+        #LatchEmerg := FALSE;
+    END_IF;
+END_IF;
+
+// Sblocco riavvio manuale: allarmi cancellati E selezione portata a 0.
+IF #BloccoRiavvio AND NOT #LatchTermico AND NOT #LatchEmerg AND #Modo = 0 THEN
+    #BloccoRiavvio := FALSE;
+END_IF;
+
+// ---------------------------------------------------------------------------
+// 3) FASCIA ORARIA (modo 3). Gestisce anche fasce a cavallo della mezzanotte
+//    (es. start 22:00, stop 06:00).
+// ---------------------------------------------------------------------------
+IF #OraStart <= #OraStop THEN
+    #InFascia := (#OraAttuale >= #OraStart) AND (#OraAttuale < #OraStop);
+ELSE
+    #InFascia := (#OraAttuale >= #OraStart) OR (#OraAttuale < #OraStop);
+END_IF;
+
+// ---------------------------------------------------------------------------
+// 4) CICLO LAVORO / PAUSA (modi 2 e 3).
+//    Il timer si auto-resetta a fine tempo e commuta la fase.
+//    Se i minuti di lavoro sono 0 il motore resta sempre in lavoro.
+// ---------------------------------------------------------------------------
+#CicloAttivo := ((#Modo = 2) OR (#Modo = 3 AND #InFascia))
+                AND NOT #BloccoRiavvio AND (#Lavoro_min > 0) AND (#Pausa_min > 0);
+
+IF #FaseLavoro THEN
+    #PT := DINT_TO_TIME(INT_TO_DINT(#Lavoro_min) * 60000);   // << MODIFICA >> 60000 = ms in 1 minuto
+ELSE
+    #PT := DINT_TO_TIME(INT_TO_DINT(#Pausa_min) * 60000);
+END_IF;
+
+// In fase lavoro il tempo conta solo a motore realmente acceso (dopo il preavviso
+// acustico, valore del ciclo precedente); in pausa conta sempre.
+#Tmr(IN := #CicloAttivo AND NOT #Tmr.Q AND (#Motore_ON OR NOT #FaseLavoro), PT := #PT);
+
+IF #Tmr.Q THEN
+    #FaseLavoro := NOT #FaseLavoro;      // fine tempo: cambia fase
+END_IF;
+IF NOT #CicloAttivo THEN
+    #FaseLavoro := TRUE;                 // fuori ciclo si riparte sempre dal lavoro
+END_IF;
+
+// ---------------------------------------------------------------------------
+// 5) RICHIESTA DI MARCIA in base al modo selezionato
+// ---------------------------------------------------------------------------
+CASE #Modo OF
+    0:  #Richiesta := FALSE;                                   // fermo
+    1:  #Richiesta := TRUE;                                    // acceso fisso
+    2:  #Richiesta := #FaseLavoro;                             // cicli lavoro/pausa
+    3:  #Richiesta := #InFascia AND #FaseLavoro;               // cicli solo in fascia oraria
+        // Se vuoi il modo 3 SENZA pause, usa:  #Richiesta := #InFascia;
+    ELSE
+        #Richiesta := FALSE;                                   // valore non valido = fermo
+END_CASE;
+
+// Nei modi 2/3 con minuti a 0 non c'e' ciclo: lavoro continuo.
+IF (#Modo = 2) AND (#Lavoro_min <= 0 OR #Pausa_min <= 0) THEN
+    #Richiesta := TRUE;
+END_IF;
+IF (#Modo = 3) AND (#Lavoro_min <= 0 OR #Pausa_min <= 0) THEN
+    #Richiesta := #InFascia;
+END_IF;
+
+// ---------------------------------------------------------------------------
+// 6) USCITA MOTORE: mai con allarmi, ingressi in allarme o riavvio pendente.
+//    Dopo un black-out, se Modo e' retentivo/ripristinato e non ci sono
+//    allarmi, Richiesta torna TRUE e il motore riparte da solo.
+// ---------------------------------------------------------------------------
+#Pronto := #Richiesta AND #Termico_OK AND #Emergenza_OK
+           AND NOT #LatchTermico AND NOT #LatchEmerg AND NOT #BloccoRiavvio;
+
+// PREAVVISO ACUSTICO: a ogni fronte di salita di "Pronto" (nuovo comando,
+// fine pausa, inizio fascia oraria, ritorno rete) suona l'avvisatore per
+// RitardoAvviso; solo dopo il motore parte. Se Pronto cade, il timer si azzera
+// e il preavviso si ripete alla ripartenza successiva.
+#TmrAvviso(IN := #Pronto, PT := #RitardoAvviso);
+#Motore_ON       := #Pronto AND #TmrAvviso.Q;
+#Avviso_Acustico := #Pronto AND NOT #TmrAvviso.Q;
+
+// ---------------------------------------------------------------------------
+// 7) SEGNALAZIONI per HMI
+// ---------------------------------------------------------------------------
+#AllarmeTermico := #LatchTermico;
+#AllarmeEmerg   := #LatchEmerg;
+#AttesaRiavvio  := #BloccoRiavvio;
+#InPausa        := (#Modo = 2 OR #Modo = 3) AND #CicloAttivo AND NOT #FaseLavoro;
+
+// NOTE:
+// - OraAttuale: leggi l'orologio con RD_LOC_T (ora locale) e converti in TOD
+//   con DTL_TO_TOD(), poi collega all'ingresso. Imposta il fuso/ora legale
+//   nella CPU.
+// - "Modo" deve essere in una variabile RETENTIVA (DB globale) per ripartire
+//   dopo il black-out.
+END_FUNCTION_BLOCK
