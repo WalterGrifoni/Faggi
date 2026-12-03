@@ -1,0 +1,66 @@
+// ============================================================
+// Autore: Walter Grifoni
+// FB_ImpostaOra - Imposta data/ora del PLC da pannello touch
+// Ambiente: TIA Portal V21 (S7-1200/1500) + Weintek EasyBuilder
+// ============================================================
+FUNCTION_BLOCK "FB_ImpostaOra"
+VAR_INPUT
+    bAbilita   : Bool;   // Consenso da livello password HMI (Weintek: bit con protezione utente)
+    bComando   : Bool;   // Pulsante "Imposta ora" sul touch (fronte di salita)
+    iAnno      : Int;    // Anno   (es. 2026)  - Weintek: oggetto Numeric Input
+    iMese      : Int;    // Mese   1..12
+    iGiorno    : Int;    // Giorno 1..31
+    iOre       : Int;    // Ore    0..23
+    iMinuti    : Int;    // Minuti 0..59
+    iSecondi   : Int;    // Secondi 0..59
+END_VAR
+VAR_OUTPUT
+    bOk        : Bool;   // Scrittura riuscita (lampada sul touch)
+    bErrDati   : Bool;   // Valori fuori range
+    iErrSys    : Int;    // Codice errore istruzione WR_SYS_T
+END_VAR
+VAR
+    rtComando  : R_TRIG;  // Rilevatore fronte di salita
+    dtNuovo    : DTL;     // Data/ora da scrivere
+    bDatiValidi: Bool;    // Esito controllo range
+END_VAR
+
+// --- 1. Rilevo il fronte del pulsante (evita scritture continue) ---
+rtComando(CLK := #bComando);
+
+// --- 2. Controllo range: MODIFICA QUI i limiti se necessario ---
+#bDatiValidi := (#iAnno >= 2020 AND #iAnno <= 2099)
+            AND (#iMese >= 1 AND #iMese <= 12)
+            AND (#iGiorno >= 1 AND #iGiorno <= 31)
+            AND (#iOre >= 0 AND #iOre <= 23)
+            AND (#iMinuti >= 0 AND #iMinuti <= 59)
+            AND (#iSecondi >= 0 AND #iSecondi <= 59);
+
+// --- 3. Esecuzione solo su fronte + consenso + dati validi ---
+IF #rtComando.Q AND #bAbilita THEN
+    #bOk := FALSE;
+    #bErrDati := NOT #bDatiValidi;
+    IF #bDatiValidi THEN
+        // Compongo la struttura DTL (Nanosecond a 0)
+        #dtNuovo.YEAR := INT_TO_UINT(#iAnno);
+        #dtNuovo.MONTH := INT_TO_USINT(#iMese);
+        #dtNuovo.DAY := INT_TO_USINT(#iGiorno);
+        #dtNuovo.HOUR := INT_TO_USINT(#iOre);
+        #dtNuovo.MINUTE := INT_TO_USINT(#iMinuti);
+        #dtNuovo.SECOND := INT_TO_USINT(#iSecondi);
+        #dtNuovo.NANOSECOND := 0;
+
+        // WR_SYS_T scrive l'ora di sistema in UTC.
+        // Se inserisci ora locale, usa WR_LOC_T (ora locale + flag ora legale)
+        // oppure imposta il fuso orario nelle proprietà CPU.
+        #iErrSys := WR_SYS_T(IN := #dtNuovo);
+        #bOk := (#iErrSys = 0);
+    END_IF;
+END_IF;
+END_FUNCTION_BLOCK
+
+// ------------------------------------------------------------
+// AVVERTENZA: la modifica dell'ora non deve influire sulle funzioni di
+// sicurezza ne' su temporizzazioni critiche. Limitare l'accesso con password.
+// Rif. Direttiva 2006/42/CE All. I 1.2.1 e 1.2.3 / EN ISO 13849-1.
+// ------------------------------------------------------------
