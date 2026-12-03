@@ -44,11 +44,12 @@ VAR
    // ---- Memorie non retentive ----
    FaseLavoro      : Bool;  // TRUE = fase lavoro, FALSE = fase pausa
    Tmr             : TON_TIME;  // Timer cicli lavoro/pausa
+   ResetTimerCiclo : Bool;  // Impone un ciclo con timer disabilitato dopo ogni scadenza
    InFascia        : Bool;  // Modo 3: ora dentro la fascia attiva
    CicloAttivo     : Bool;  // Modo 2/3 abilitato al ciclo
    Richiesta       : Bool;  // Richiesta di marcia calcolata dal modo
    PT              : Time;  // Tempo preset corrente
-   Pronto          : Bool;  // Marcia consentita (prima del preavviso acustico)
+   Pronto          : Bool;  // Marcia consentita (prima del preavviso)
    TmrAvviso       : TON_TIME;  // Timer preavviso acustico
 END_VAR
 
@@ -101,7 +102,8 @@ END_IF;
 
 // ---------------------------------------------------------------------------
 // 4) CICLO LAVORO / PAUSA (modi 2 e 3).
-//    Il timer si auto-resetta a fine tempo e commuta la fase.
+//    Dopo la scadenza, ResetTimerCiclo disabilita il TON per un ciclo PLC:
+//    cosi' il timer si azzera prima di iniziare a contare la fase successiva.
 //    Se i minuti di lavoro sono 0 il motore resta sempre in lavoro.
 // ---------------------------------------------------------------------------
 #CicloAttivo := ((#Modo = 2) OR (#Modo = 3 AND #InFascia))
@@ -114,14 +116,19 @@ ELSE
 END_IF;
 
 // In fase lavoro il tempo conta solo a motore realmente acceso (dopo il preavviso
-// acustico, valore del ciclo precedente); in pausa conta sempre.
-#Tmr(IN := #CicloAttivo AND NOT #Tmr.Q AND (#Motore_ON OR NOT #FaseLavoro), PT := #PT);
+// acustico, valore del ciclo precedente); in pausa conta sempre. ResetTimerCiclo
+// crea un reset esplicito del TON, senza dipendere dal suo stesso bit Q in IN.
+#Tmr(IN := #CicloAttivo AND NOT #ResetTimerCiclo AND (#Motore_ON OR NOT #FaseLavoro), PT := #PT);
 
 IF #Tmr.Q THEN
     #FaseLavoro := NOT #FaseLavoro;      // fine tempo: cambia fase
+    #ResetTimerCiclo := TRUE;            // al prossimo ciclo azzera il TON
+ELSIF #ResetTimerCiclo THEN
+    #ResetTimerCiclo := FALSE;           // timer azzerato: abilita la fase successiva
 END_IF;
 IF NOT #CicloAttivo THEN
     #FaseLavoro := TRUE;                 // fuori ciclo si riparte sempre dal lavoro
+    #ResetTimerCiclo := FALSE;           // il TON viene comunque azzerato da IN=FALSE
 END_IF;
 
 // ---------------------------------------------------------------------------
