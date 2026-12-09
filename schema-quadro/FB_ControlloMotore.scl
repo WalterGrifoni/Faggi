@@ -22,8 +22,12 @@ VAR_INPUT
    Lavoro_min      : Int;   // Modi 2 e 3: minuti di LAVORO (motore acceso)
    Pausa_min       : Int;   // Modi 2 e 3: minuti di PAUSA (motore fermo)
    OraAttuale      : TOD;   // Ora corrente (da orologio CPU, vedi nota in fondo)
-   OraStart        : TOD;   // Modo 3: ora di partenza
-   OraStop         : TOD;   // Modo 3: ora di spegnimento
+   // Modo 3: orari da HMI come numeri interi (Weintek scrive Int, non TOD).
+   // << MODIFICA >> collega questi 4 ingressi ai campi HMI Ora/Minuti inizio e fine
+   OraStart_h      : Int;   // Modo 3: ora di partenza, ore   (0..23)
+   OraStart_m      : Int;   // Modo 3: ora di partenza, minuti (0..59)
+   OraStop_h       : Int;   // Modo 3: ora di spegnimento, ore   (0..23)
+   OraStop_m       : Int;   // Modo 3: ora di spegnimento, minuti (0..59)
    RitardoAvviso   : Time := T#5s;  // << MODIFICA >> durata avviso acustico prima di OGNI ripartenza
 END_VAR
 
@@ -51,6 +55,8 @@ VAR
    PT              : Time;  // Tempo preset corrente
    Pronto          : Bool;  // Marcia consentita (prima del preavviso)
    TmrAvviso       : TON_TIME;  // Timer preavviso acustico
+   OraStart        : TOD;   // Ora di partenza ricavata da ore/minuti
+   OraStop         : TOD;   // Ora di spegnimento ricavata da ore/minuti
 END_VAR
 
 BEGIN
@@ -93,7 +99,14 @@ END_IF;
 // ---------------------------------------------------------------------------
 // 3) FASCIA ORARIA (modo 3). Gestisce anche fasce a cavallo della mezzanotte
 //    (es. start 22:00, stop 06:00).
+//    Ore e minuti (Int) vengono limitati ai valori validi e convertiti in TOD
+//    (millisecondi dalla mezzanotte): ora*3600000 + minuti*60000.
 // ---------------------------------------------------------------------------
+#OraStart := DINT_TO_TOD(INT_TO_DINT(LIMIT(MN := 0, IN := #OraStart_h, MX := 23)) * 3600000   // << MODIFICA >> 3600000 = ms in 1 ora
+                       + INT_TO_DINT(LIMIT(MN := 0, IN := #OraStart_m, MX := 59)) * 60000);
+#OraStop  := DINT_TO_TOD(INT_TO_DINT(LIMIT(MN := 0, IN := #OraStop_h, MX := 23)) * 3600000
+                       + INT_TO_DINT(LIMIT(MN := 0, IN := #OraStop_m, MX := 59)) * 60000);
+
 IF #OraStart <= #OraStop THEN
     #InFascia := (#OraAttuale >= #OraStart) AND (#OraAttuale < #OraStop);
 ELSE
